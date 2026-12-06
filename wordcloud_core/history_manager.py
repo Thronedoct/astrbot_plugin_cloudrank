@@ -6,13 +6,14 @@ import asyncio
 from typing import List, Dict, Any, Optional, Tuple
 import traceback
 
-from sqlalchemy import Column, Integer, String, Boolean, Index, select, func
+from sqlalchemy import Column, Integer, String, Boolean, Index, and_, or_, select, func
 from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 from astrbot.api.star import Context
+from astrbot.core.platform.platform import Platform
 
 from ..utils import get_current_timestamp, get_day_start_end_timestamps
 
@@ -46,6 +47,25 @@ def _session_filter(session_id: str | list[str]):
     return MessageHistory.session_id.in_(session_ids)
 
 
+def _select_chat_history(*columns):
+    """跳过历史库中误存的定时任务提示，保留原始记录。"""
+    sender = MessageHistory.sender_id
+    old_cron_sender = and_(
+        MessageHistory.is_group.is_(False),
+        func.substr(MessageHistory.session_id, -(func.length(sender) + 1))
+        == ":" + sender,
+    )
+    cron_prompt = and_(
+        func.coalesce(MessageHistory.sender_name, "").in_(("System", "Scheduler")),
+        or_(sender == "astrbot", old_cron_sender),
+        MessageHistory.message.contains("CRON JOB CONTEXT"),
+        MessageHistory.message.contains(
+            "The following object describes the scheduled task that triggered you"
+        ),
+    )
+    return select(*columns).select_from(MessageHistory).where(~cron_prompt)
+
+
 class HistoryManager:
     """聊天历史记录管理器类"""
 
@@ -76,20 +96,43 @@ class HistoryManager:
 
 
 
-    def onebot_instance_ids(self) -> list[str]:
-        return [
-            platform.meta().id for platform in self.context.platform_manager.platform_insts
-            if platform.meta().name == "aiocqhttp"
-        ]
+    def platform_instances(self) -> tuple[dict[str, tuple[str, Platform]], bool]:
+        """返回可识别的平台实例，并标记平台清单是否完整。"""
+        try:
+            platforms = list(self.context.platform_manager.platform_insts)
+        except Exception:
+            logger.warning("无法读取平台实例列表，跳过归属不明的旧 QQ 历史")
+            return {}, False
+        instances = {}
+        complete = True
+        for platform in platforms:
+            try:
+                meta = platform.meta()
+                instances[meta.id] = (meta.name, platform)
+            except Exception:
+                complete = False
+                logger.warning("无法读取 %s 的平台信息，跳过归属不明的旧 QQ 历史",
+                               type(platform).__name__)
+        return instances, complete
 
     def session_for_event(self, event: AstrMessageEvent) -> str:
         group = event.get_group_id()
         if not group:
             return event.unified_msg_origin
         platform = event.get_platform_name() or "unknown_platform"
-        if platform == "aiocqhttp" and len(self.onebot_instance_ids()) > 1:
+        if platform == "aiocqhttp":
             return f"{event.get_platform_id()}:GroupMessage:{group}"
         return f"{platform}_group_{group}"
+
+    def history_sessions_for_event(self, primary: str, event: AstrMessageEvent) -> list[str]:
+        """旧 QQ 群记录缺少账号，仅在实例归属可确定时合并。"""
+        group = event.get_group_id()
+        if group and event.get_platform_name() == "aiocqhttp":
+            instances, complete = self.platform_instances()
+            ids = {key for key, (name, _) in instances.items() if name == "aiocqhttp"}
+            if complete and ids == {event.get_platform_id()}:
+                return [primary, f"aiocqhttp_group_{group}"]
+        return [primary]
 
     async def save_message(self, event: AstrMessageEvent) -> bool:
         """
@@ -194,7 +237,7 @@ class HistoryManager:
 
             # 创建查询
             query = (
-                select(MessageHistory)
+                _select_chat_history(MessageHistory)
                 .where(MessageHistory.session_id == session_id)
                 .where(MessageHistory.timestamp >= start_time)
                 .order_by(MessageHistory.timestamp.desc())
@@ -244,7 +287,7 @@ class HistoryManager:
 
             # 创建查询
             query = (
-                select(func.distinct(MessageHistory.session_id))
+                _select_chat_history(func.distinct(MessageHistory.session_id))
                 .where(MessageHistory.timestamp >= start_time)
             )
 
@@ -280,7 +323,7 @@ class HistoryManager:
 
             # 创建查询 - 使用正序，使旧的消息在前
             query = (
-                select(MessageHistory.message)
+                _select_chat_history(MessageHistory.message)
                 .where(_session_filter(session_id))
                 .where(MessageHistory.timestamp >= start_time)
                 .order_by(MessageHistory.timestamp.asc(), MessageHistory.id.asc())
@@ -306,7 +349,7 @@ class HistoryManager:
             logger.error(f"获取消息文本失败: {e}")
             return []
 
-    async def get_todays_message_texts(self, session_id: str, limit: int = 1000) -> List[str]:
+    async def get_todays_message_texts(self, session_id: str | list[str], limit: int = 1000) -> List[str]:
         """
         获取今天的消息文本列表
 
@@ -326,11 +369,11 @@ class HistoryManager:
 
             # 创建查询
             query = (
-                select(MessageHistory.message)
-                .where(MessageHistory.session_id == session_id)
+                _select_chat_history(MessageHistory.message)
+                .where(_session_filter(session_id))
                 .where(MessageHistory.timestamp >= start_timestamp)
                 .where(MessageHistory.timestamp <= end_timestamp)
-                .order_by(MessageHistory.timestamp.asc())
+                .order_by(MessageHistory.timestamp.asc(), MessageHistory.id.asc())
                 .limit(limit)
             )
 
@@ -367,7 +410,7 @@ class HistoryManager:
 
             # 构建查询，只获取群聊会话
             query = (
-                select(func.distinct(MessageHistory.session_id))
+                _select_chat_history(func.distinct(MessageHistory.session_id))
                 .where(
                     MessageHistory.timestamp >= start_time,
                     MessageHistory.is_group == True
@@ -389,7 +432,7 @@ class HistoryManager:
             logger.error(f"获取活跃群聊会话失败: {e}")
             return []
 
-    async def get_message_count_today(self, session_id: str) -> int:
+    async def get_message_count_today(self, session_id: str | list[str]) -> int:
         """
         获取今天的消息数量
 
@@ -405,10 +448,9 @@ class HistoryManager:
 
             # 构建查询
             query = (
-                select(func.count().label('count'))
-                .select_from(MessageHistory)
+                _select_chat_history(func.count().label('count'))
                 .where(
-                    MessageHistory.session_id == session_id,
+                    _session_filter(session_id),
                     MessageHistory.timestamp >= start_timestamp,
                     MessageHistory.timestamp <= end_timestamp
                 )
@@ -442,7 +484,7 @@ class HistoryManager:
 
             # 创建查询
             query = (
-                select(func.count())
+                _select_chat_history(func.count())
                 .where(_session_filter(session_id))
                 .where(MessageHistory.timestamp >= start_time)
             )
@@ -462,7 +504,7 @@ class HistoryManager:
             return 0
 
     async def get_active_users(
-        self, session_id: str, days: int = 1, limit: int = 10
+        self, session_id: str | list[str], days: int = 1, limit: int = 10
     ) -> List[Tuple[str, str, int]]:
         """
         获取指定会话中最活跃的用户（按发言数量排序）
@@ -475,52 +517,16 @@ class HistoryManager:
         Returns:
             用户活跃度排名列表，格式为 [(user_id, user_name, message_count), ...]
         """
-        try:
-            # 计算时间范围
-            if days == 1:
-                # 使用当天时间范围
-                start_timestamp, end_timestamp = get_day_start_end_timestamps()
-            else:
-                # 计算过去days天的时间范围
-                current_time = get_current_timestamp()
-                start_timestamp = current_time - (days * 24 * 60 * 60)
-                end_timestamp = current_time
+        if days == 1:
+            start_timestamp, end_timestamp = get_day_start_end_timestamps()
+        else:
+            end_timestamp = get_current_timestamp()
+            start_timestamp = end_timestamp - days * 24 * 60 * 60
+        return await self.get_active_users_for_date_range(
+            session_id, start_timestamp, end_timestamp, limit
+        )
 
-            # 创建查询
-            query = (
-                select(
-                    MessageHistory.sender_id,
-                    MessageHistory.sender_name,
-                    func.count().label('message_count')
-                )
-                .where(MessageHistory.session_id == session_id)
-                .where(MessageHistory.timestamp >= start_timestamp)
-                .where(MessageHistory.timestamp <= end_timestamp)
-                .group_by(MessageHistory.sender_id, MessageHistory.sender_name)
-                .order_by(func.count().desc())
-                .limit(limit)
-            )
-
-            async with self.db.get_db() as session:
-                result = await session.execute(query)
-                rows = result.all()
-
-                # 转换为所需格式
-                user_list = [
-                    (
-                        row.sender_id,
-                        row.sender_name or row.sender_id,  # 如果没有名称，使用ID
-                        row.message_count
-                    )
-                    for row in rows
-                ]
-
-                return user_list
-        except Exception as e:
-            logger.error(f"获取活跃用户失败: {e}, session_id={session_id}, days={days}")
-            return []
-
-    async def get_total_users_today(self, session_id: str) -> int:
+    async def get_total_users_today(self, session_id: str | list[str]) -> int:
         """
         获取今天在指定会话中发言的总用户数
 
@@ -530,26 +536,10 @@ class HistoryManager:
         Returns:
             用户数量
         """
-        try:
-            # 获取今天的开始和结束时间戳
-            start_timestamp, end_timestamp = get_day_start_end_timestamps()
-
-            # 创建查询
-            query = (
-                select(func.count(func.distinct(MessageHistory.sender_id)))
-                .where(MessageHistory.session_id == session_id)
-                .where(MessageHistory.timestamp >= start_timestamp)
-                .where(MessageHistory.timestamp <= end_timestamp)
-            )
-
-            async with self.db.get_db() as session:
-                result = await session.execute(query)
-                count = result.scalar()
-                return count or 0
-
-        except Exception as e:
-            logger.error(f"获取今天的用户数量失败: {e}")
-            return 0
+        start_timestamp, end_timestamp = get_day_start_end_timestamps()
+        return await self.get_total_users_for_date_range(
+            session_id, start_timestamp, end_timestamp
+        )
 
     async def get_total_users_for_date_range(
         self, session_id: str | list[str], start_timestamp: int, end_timestamp: int
@@ -568,7 +558,7 @@ class HistoryManager:
         try:
             # 创建查询
             query = (
-                select(func.count(func.distinct(MessageHistory.sender_id)))
+                _select_chat_history(func.count(func.distinct(MessageHistory.sender_id)))
                 .where(_session_filter(session_id))
                 .where(MessageHistory.timestamp >= start_timestamp)
                 .where(MessageHistory.timestamp <= end_timestamp)
@@ -604,18 +594,26 @@ class HistoryManager:
             活跃用户列表，每个元素为 (sender_id, sender_name, message_count)
         """
         try:
-            # 创建查询
-            query = (
-                select(
-                    MessageHistory.sender_id,
-                    func.max(MessageHistory.sender_name).label('sender_name'),
-                    func.count().label('message_count')
+            sender = MessageHistory.sender_id
+            ranked = (
+                _select_chat_history(
+                    sender,
+                    MessageHistory.sender_name,
+                    func.count().over(partition_by=sender).label("message_count"),
+                    func.row_number().over(
+                        partition_by=sender,
+                        order_by=(MessageHistory.timestamp.desc(), MessageHistory.id.desc()),
+                    ).label("latest"),
                 )
                 .where(_session_filter(session_id))
                 .where(MessageHistory.timestamp >= start_timestamp)
                 .where(MessageHistory.timestamp <= end_timestamp)
-                .group_by(MessageHistory.sender_id)
-                .order_by(func.count().desc(), MessageHistory.sender_id)
+                .subquery()
+            )
+            query = (
+                select(ranked.c.sender_id, ranked.c.sender_name, ranked.c.message_count)
+                .where(ranked.c.latest == 1)
+                .order_by(ranked.c.message_count.desc(), ranked.c.sender_id)
                 .limit(limit)
             )
 
@@ -688,7 +686,7 @@ class HistoryManager:
 
             # 创建查询
             query = (
-                select(MessageHistory.message)
+                _select_chat_history(MessageHistory.message)
                 .where(_session_filter(session_id))
                 .where(MessageHistory.timestamp >= start_timestamp)
                 .where(MessageHistory.timestamp <= end_timestamp)

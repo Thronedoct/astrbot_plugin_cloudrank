@@ -418,10 +418,12 @@ def extract_group_id_from_session(session_id: str) -> Optional[str]:
             logger.warning("会话ID为空，无法提取群号")
             return None
 
-        # 特别处理带 "@chatroom" 的格式（如 wechatpadpro_group_123456789@chatroom）
+        # 保留旧式和标准会话 ID 中的微信群后缀。
         import re
 
-        match = re.match(r".+?_group_(\d+@chatroom)", session_id)
+        match = re.fullmatch(
+            r"(?:.+?_group_|[^:]+:GroupMessage:)(\d+@chatroom)", session_id
+        )
         if match:
             return match.group(1)
 

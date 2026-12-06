@@ -7,6 +7,8 @@ import time
 import datetime
 import traceback
 import asyncio
+from collections.abc import Awaitable, Callable
+from functools import partial
 from pathlib import Path
 
 from filelock import FileLock, Timeout
@@ -17,6 +19,8 @@ from astrbot.api.star import Star, Context, register, StarTools
 from astrbot.api.event import filter, AstrMessageEvent, MessageChain
 from astrbot.api.event import MessageEventResult
 from astrbot.api.event.filter import EventMessageType
+from astrbot.core.platform.message_session import MessageSession
+from astrbot.core.platform.platform import Platform
 import astrbot.api.message_components as Comp
 
 from .constant import (
@@ -197,21 +201,49 @@ class WordCloudPlugin(Star):
         )
         return internal_db_session_id
 
-    def _scheduled_sessions(self, sessions: list[str]) -> dict[str, list[str]]:
-        """Group stored histories by the platform instance and chat they reach."""
-        qq_instances = self.history_manager.onebot_instance_ids()
+    def _scheduled_sessions(
+        self, sessions: list[str]
+    ) -> tuple[dict[str, list[str]], Callable[[str, MessageChain], Awaitable[bool]]]:
+        """按实际接收消息的平台实例和会话合并历史。"""
+        instances, complete = self.history_manager.platform_instances()
+        qq_instances = {
+            key for key, (name, _) in instances.items() if name == "aiocqhttp"
+        }
         targets: dict[str, list[str]] = {}
         for session in sessions:
-            if session.startswith("aiocqhttp_group_") and len(qq_instances) != 1:
-                logger.warning("跳过无法确定 OneBot 实例的旧会话 %s", session)
-                continue
-            target = self._get_astrbot_sendable_session_id(session)
+            if session.startswith("aiocqhttp_group_"):
+                if not complete or len(qq_instances) != 1:
+                    logger.warning("跳过无法确定 OneBot 实例的旧会话 %s", session)
+                    continue
+                instance = next(iter(qq_instances))
+                group = session.removeprefix("aiocqhttp_group_")
+                target = f"{instance}:GroupMessage:{group}"
+            else:
+                target = self._get_astrbot_sendable_session_id(session)
             platform, _, chat = target.partition(":GroupMessage:")
             if platform in qq_instances and "_" in chat:
-                # OneBot delivers isolated sessions to the last (group) ID.
+                # OneBot 独立会话的最后一段是实际群号。
                 target = f"{platform}:GroupMessage:{chat.rsplit('_', 1)[1]}"
             targets.setdefault(target, []).append(session)
-        return targets
+        send = self.context.send_message if complete else partial(
+            self._send_to_known_platform, instances
+        )
+        return targets, send
+
+    async def _send_to_known_platform(
+        self,
+        instances: dict[str, tuple[str, Platform]],
+        session_id: str,
+        message: MessageChain,
+    ) -> bool:
+        """平台信息有缺失时，直接使用已确认的目标，避免再次扫描故障实例。"""
+        session = MessageSession.from_str(session_id)
+        route = instances.get(session.platform_id)
+        if route is None:
+            return False
+        _, platform = route
+        await platform.send_by_session(session, message)
+        return True
 
     def _ensure_resource_files(self, data_dir: Path) -> None:
         """
@@ -596,6 +628,13 @@ class WordCloudPlugin(Star):
     @filter.event_message_type(EventMessageType.ALL)
     async def record_message(self, event: AstrMessageEvent):
         """监听所有消息并记录用于后续词云生成"""
+        # 旧版 AstrBot 用 cron 平台标记内部事件，新版用 agent_wakeup 事件类型。
+        if (
+            getattr(event, "event_kind", None) == "agent_wakeup"
+            or event.get_platform_name() == "cron"
+        ):
+            return
+
         try:
             # 获取是否计入机器人消息的配置
             include_bot_msgs = self.config.get("include_bot_messages", False)
@@ -761,11 +800,12 @@ class WordCloudPlugin(Star):
                 return
 
             group_id_val = event.get_group_id()
-            target_session_id_for_query = self.history_manager.session_for_event(event)
+            session_id = self.history_manager.session_for_event(event)
+            histories = self.history_manager.history_sessions_for_event(session_id, event)
 
             if self.debug_mode:
                 logger.info(
-                    f"WordCloud生成请求: 会话ID={target_session_id_for_query}, 天数={actual_days}"
+                    f"WordCloud生成请求: 会话ID={session_id}, 天数={actual_days}"
                 )
 
             # 检查群聊是否启用
@@ -776,14 +816,14 @@ class WordCloudPlugin(Star):
             max_messages_for_generation = 5000  # 增加单次生成处理的消息上限
 
             texts = await self.history_manager.get_message_texts(
-                session_id=target_session_id_for_query,
+                session_id=histories,
                 days=actual_days,
                 limit=max_messages_for_generation,
             )
             # 获取真实的消息总数
             actual_total_messages = (
                 await self.history_manager.get_message_count_for_days(
-                    session_id=target_session_id_for_query, days=actual_days
+                    session_id=histories, days=actual_days
                 )
             )
 
@@ -805,7 +845,7 @@ class WordCloudPlugin(Star):
 
             # 生成词云图片
             image_path, path_obj = self.wordcloud_generator.generate_wordcloud(
-                word_counts, target_session_id_for_query, title=title
+                word_counts, session_id, title=title
             )
 
             # 发送结果
@@ -977,10 +1017,11 @@ class WordCloudPlugin(Star):
         """生成当前会话今天的词云图"""
         try:
             group_id_val = event.get_group_id()
-            target_session_id_for_query = self.history_manager.session_for_event(event)
+            session_id = self.history_manager.session_for_event(event)
+            histories = self.history_manager.history_sessions_for_event(session_id, event)
 
             if self.debug_mode:
-                logger.info(f"今日词云生成请求: 会话ID={target_session_id_for_query}")
+                logger.info(f"今日词云生成请求: 会话ID={session_id}")
                 logger.info(f"Event unified_msg_origin: {event.unified_msg_origin}")
                 logger.info(f"Event platform_id: {event.get_platform_id()}")
 
@@ -993,13 +1034,13 @@ class WordCloudPlugin(Star):
             max_messages_for_generation = 5000
 
             texts = await self.history_manager.get_todays_message_texts(
-                session_id=target_session_id_for_query,
+                session_id=histories,
                 limit=max_messages_for_generation,
             )
             # 获取今天的真实消息总数
             actual_total_messages_today = (
                 await self.history_manager.get_message_count_today(
-                    target_session_id_for_query
+                    histories
                 )
             )
 
@@ -1023,7 +1064,7 @@ class WordCloudPlugin(Star):
 
             # 生成词云图片
             image_path, path_obj = self.wordcloud_generator.generate_wordcloud(
-                word_counts, target_session_id_for_query, title=title
+                word_counts, session_id, title=title
             )
 
             # 发送结果
@@ -1043,17 +1084,17 @@ class WordCloudPlugin(Star):
             if show_ranking_config:
                 try:
                     logger.info(
-                        f"开始为会话 {target_session_id_for_query} 生成用户排行榜"
+                        f"开始为会话 {session_id} 生成用户排行榜"
                     )
                     total_users = await self.history_manager.get_total_users_today(
-                        target_session_id_for_query
+                        histories
                     )
                     logger.info(f"本日总参与用户数: {total_users}")
 
                     ranking_limit = self.config.get("ranking_user_count", 5)
                     logger.info(f"排行榜显示数量上限: {ranking_limit}")
                     active_users = await self.history_manager.get_active_users(
-                        target_session_id_for_query, days=1, limit=ranking_limit
+                        histories, days=1, limit=ranking_limit
                     )
                     logger.info(
                         f"获取到活跃用户数量: {len(active_users) if active_users else 0}"
@@ -1082,7 +1123,7 @@ class WordCloudPlugin(Star):
 
                         final_ranking_str = "\n".join(ranking_text_lines)
                         sendable_session_id = self._get_astrbot_sendable_session_id(
-                            target_session_id_for_query
+                            session_id
                         )
                         logger.info(f"准备发送排行榜到会话: {sendable_session_id}")
                         ranking_msg_chain = MessageChain(
@@ -1099,7 +1140,7 @@ class WordCloudPlugin(Star):
 
                 except Exception as ranking_error:
                     logger.error(
-                        f"为会话 {target_session_id_for_query} (群 {group_id_val}) 生成用户排行榜失败: {ranking_error}"
+                        f"为会话 {session_id} (群 {group_id_val}) 生成用户排行榜失败: {ranking_error}"
                     )
                     if self.debug_mode:
                         logger.debug(f"排行榜错误详情: {traceback.format_exc()}")
@@ -1316,7 +1357,8 @@ class WordCloudPlugin(Star):
             # 获取活跃会话
             active_sessions = await self.history_manager.get_active_sessions(days)
 
-            for session_id, histories in self._scheduled_sessions(active_sessions).items():
+            targets, send = self._scheduled_sessions(active_sessions)
+            for session_id, histories in targets.items():
                 try:
                     # 如果是群聊，检查是否启用
                     group_id = (
@@ -1359,12 +1401,15 @@ class WordCloudPlugin(Star):
                     if not path_obj:
                         logger.warning(f"会话 {session_id} 未生成词云图片")
                         continue
-                    await self.context.send_message(
+                    sent = await send(
                         session_id,
                         MessageEventResult().message(
                             f"[自动词云] 这是最近{days}天的聊天词云，共统计了{actual_total_messages}条消息:"
                         ).file_image(str(path_obj)),
                     )
+                    if not sent:
+                        logger.warning(f"未找到会话 {session_id} 对应的发送平台")
+                        continue
 
                     # 避免发送过快
                     await asyncio.sleep(2)
@@ -1400,7 +1445,8 @@ class WordCloudPlugin(Star):
                 logger.info(f"发现活跃会话数量: {len(active_sessions)}")
 
                 # 遍历所有活跃会话
-                for session_id, histories in self._scheduled_sessions(active_sessions).items():
+                targets, send = self._scheduled_sessions(active_sessions)
+                for session_id, histories in targets.items():
                     try:
                         # 检查是否是群聊
                         if (
@@ -1487,40 +1533,8 @@ class WordCloudPlugin(Star):
                                 f"Attempting to send message to session_id: {sendable_session_id} (derived from group_id: {group_id})"
                             )
 
-                            # 检查平台是否可用
-                            platform_available = False
-                            available_platforms = []
-                            aiocqhttp_platform_id = None
-                            for (
-                                platform
-                            ) in self.context.platform_manager.platform_insts:
-                                platform_id = platform.meta().id
-                                platform_name = platform.meta().name
-                                available_platforms.append(
-                                    f"{platform_id}({platform_name})"
-                                )
-                                if platform_name == "aiocqhttp":
-                                    platform_available = True
-                                    aiocqhttp_platform_id = platform_id
-                                    logger.debug(
-                                        f"Found aiocqhttp platform with ID: {platform_id}"
-                                    )
-                                    break
-
-                            logger.debug(f"Available platforms: {available_platforms}")
-
-                            if not platform_available:
-                                logger.error(
-                                    "aiocqhttp platform not found or not available"
-                                )
-                            else:
-                                logger.debug(
-                                    f"Using aiocqhttp platform ID: {aiocqhttp_platform_id}"
-                                )
-
-                            # 使用 MessageEventResult 的正确方法发送消息
                             try:
-                                result = await self.context.send_message(
+                                result = await send(
                                     sendable_session_id,
                                     MessageEventResult()
                                     .message(f"【每日词云】{date_str_title}热词统计\n")
@@ -1642,7 +1656,7 @@ class WordCloudPlugin(Star):
                                             ranking_msg_chain = MessageChain(
                                                 [Comp.Plain(final_ranking_str)]
                                             )
-                                            await self.context.send_message(
+                                            await send(
                                                 sendable_session_id, ranking_msg_chain
                                             )
                                     except Exception as ranking_error:  # Catch errors during ranking generation/sending
